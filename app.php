@@ -11,6 +11,12 @@ $currentUser = require_login();
 $canEdit     = can_edit();
 $isAdmin     = is_admin();
 
+// Everything from the connection through the last startup query is wrapped.
+// Previously only the constructor was guarded, so a failure in any of the
+// six queries below — or any PHP Error — became a bare IIS 500 with nothing
+// recorded. That is the likeliest source of a "500 right after signing in,
+// cleared on refresh" report: the ACS succeeds, redirects here, and this
+// page is what actually fails.
 try {
     $pdo = new PDO(
         'sqlsrv:Server=' . DB_HOST . ';Database=' . DB_NAME,
@@ -18,9 +24,11 @@ try {
         [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
          PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
     );
-} catch (PDOException $e) {
-    die('Database connection failed.');
+} catch (Throwable $e) {
+    fail_with_reference('app.php database connection', $e);
 }
+
+try {
 
 // ── Ensure dubbot_stats table exists ─────────────────────────────────────
 $pdo->exec("
@@ -125,6 +133,9 @@ $employees = $pdo->query("
 
 // ── Most recent DubBot sync timestamp ────────────────────────────────────
 $dbLastUpdated = $pdo->query("SELECT MAX(updated_at) FROM dubbot_stats")->fetchColumn();
+} catch (Throwable $e) {
+    fail_with_reference('app.php startup queries', $e);
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 function h(mixed $v): string {

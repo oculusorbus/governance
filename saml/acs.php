@@ -18,27 +18,9 @@
 require_once __DIR__ . '/_init.php';
 require_once __DIR__ . '/../config.php';
 
-/**
- * Every failure past this point gets a short reference the user can quote,
- * with the detail going to the log rather than the browser.
- *
- * Sign-in failures are reported by people who cannot read the server log,
- * often hours later ("it 500'd around 4:17"). Without a reference, matching
- * a report to a log line means guessing from timestamps.
- */
-function acs_fail(string $context, Throwable|string $detail, int $code = 500): never {
-    $ref = strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
-    $msg = $detail instanceof Throwable
-        ? get_class($detail) . ': ' . $detail->getMessage()
-          . ' @ ' . $detail->getFile() . ':' . $detail->getLine()
-        : $detail;
-    error_log("SAML ACS [{$ref}] {$context}: {$msg}");
-    http_response_code($code);
-    exit(
-        "Sign-in could not be completed.\n\n"
-        . "Reference: {$ref}\n\n"
-        . "Please pass that reference to the Web Team — it identifies this exact failure in the server log."
-    );
+// Failures report through fail_with_reference() in auth.php.
+function acs_fail(string $c, Throwable|string $d, int $code = 500): never {
+    fail_with_reference('ACS ' . $c, $d, $code);
 }
 
 $auth = saml_auth();

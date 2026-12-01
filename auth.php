@@ -25,6 +25,32 @@
 
 // 'pending' outranks nothing: a pending account is authenticated but
 // approved for nothing, so every user_has_role() check fails for it.
+/**
+ * Fails with a short reference the user can quote, detail going to the log.
+ *
+ * Failures get reported by people who cannot read the server log, often
+ * hours later ("it 500'd right after I signed in"). Without a reference,
+ * matching a report to a log line means guessing from timestamps — which is
+ * exactly what the first SSO 500 cost to diagnose.
+ *
+ * Catch Throwable, not Exception, wherever this is used: a TypeError is an
+ * Error, sails past catch(Exception), and produces an unexplained 500.
+ */
+function fail_with_reference(string $context, Throwable|string $detail, int $code = 500): never {
+    $ref = strtoupper(substr(bin2hex(random_bytes(3)), 0, 6));
+    $msg = $detail instanceof Throwable
+        ? get_class($detail) . ': ' . $detail->getMessage()
+          . ' @ ' . $detail->getFile() . ':' . $detail->getLine()
+        : $detail;
+    error_log("WEBGOV [{$ref}] {$context}: {$msg}");
+    http_response_code($code);
+    exit(
+        "Something went wrong loading this page.\n\n"
+        . "Reference: {$ref}\n\n"
+        . "Please pass that reference to the Web Team — it identifies this exact failure in the server log."
+    );
+}
+
 const ROLE_RANK = ['pending' => 0, 'viewer' => 1, 'editor' => 2, 'admin' => 3];
 
 /**
