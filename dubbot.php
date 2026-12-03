@@ -6,12 +6,16 @@
  */
 session_start();
 require_once 'config.php';
+require_once __DIR__ . '/auth.php';
 
-if (empty($_SESSION['auth'])) {
-    http_response_code(401);
-    echo json_encode(['error' => 'Unauthorized']);
-    exit;
-}
+// Refreshing DubBot data is a write operation — it updates dubbot_stats and
+// appends to dubbot_score_history — so it takes the same 'editor' gate as
+// api.php rather than a bare "is anyone logged in" check. The old
+// $_SESSION['auth'] test let any authenticated employee, including viewers
+// and accounts still pending approval, proxy arbitrary GraphQL through the
+// organisation's DubBot API key.
+header('Content-Type: application/json');
+api_require_role('editor');
 
 if (!defined('DUBBOT_API_KEY') || DUBBOT_API_KEY === '') {
     http_response_code(500);

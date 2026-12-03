@@ -47,6 +47,36 @@ $pdo->exec("
     )
 ");
 
+// ── Ensure dubbot_score_history table exists ─────────────────────────────
+// Retained accessibility-score history, kept as evidence for ADA Title II
+// monitoring (FY26 Internal Audit finding #2). dubbot_stats holds only the
+// current snapshot and is overwritten on every refresh; this table is the
+// durable record.
+//
+// Rows are run-length encoded: an unchanged score extends the current row's
+// last_seen_at rather than inserting a duplicate. So a row means "this site
+// held this accessibility score from first_seen_at through last_seen_at",
+// which answers both questions an auditor asks — what was the score on a
+// given date, and when did we last confirm it.
+$pdo->exec("
+    IF OBJECT_ID('dubbot_score_history','U') IS NULL
+    CREATE TABLE dubbot_score_history (
+        id            INT IDENTITY(1,1) PRIMARY KEY,
+        site_id       INT NOT NULL,
+        accessibility DECIMAL(6,2) NULL,
+        score         DECIMAL(6,2) NULL,
+        pages_count   INT NULL,
+        first_seen_at DATETIME2 NOT NULL CONSTRAINT DF_dsh_first DEFAULT SYSUTCDATETIME(),
+        last_seen_at  DATETIME2 NOT NULL CONSTRAINT DF_dsh_last  DEFAULT SYSUTCDATETIME(),
+        source        VARCHAR(16) NOT NULL CONSTRAINT DF_dsh_src  DEFAULT 'refresh'
+    )
+");
+$pdo->exec("
+    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_dsh_site_time')
+        CREATE INDEX IX_dsh_site_time
+            ON dubbot_score_history (site_id, first_seen_at DESC)
+");
+
 // ── Ensure employees.dubbot_enrolled tracking columns exist ──────────────
 // NULL = never checked; 0 = checked, not a DubBot user; 1 = checked, enrolled.
 $pdo->exec("
@@ -918,7 +948,9 @@ $defaultHidden = ['site', 'description'];
         <th scope="colgroup" colspan="3" class="grp-classification">Classification</th>
         <th scope="colgroup" colspan="8" class="grp-dubbot" id="grp-dubbot">DubBot
             <span id="db-status-live" role="status" aria-live="polite"><?php if ($dbLastUpdated): ?><span class="db-hdr-status">Updated <?= h(date('M j, Y', strtotime($dbLastUpdated))) ?></span><?php endif; ?></span>
+            <?php if (user_has_role('editor')): /* Render-gated, not CSS-hidden: a hidden button is still clickable from the console, and the proxy behind it carries the DubBot API key. */ ?>
             <button class="db-refresh-btn" id="db-refresh-btn" onclick="loadDubBotData()" title="Refresh DubBot data from API">↻ Refresh</button>
+            <?php endif; ?>
         </th>
     </tr>
     <!-- Column headers -->
@@ -1389,6 +1421,9 @@ $defaultHidden = ['site', 'description'];
        than letting them discover it via a 403. */
     body.role-viewer #btn-add,
     body.role-viewer .site-edit-btn,
+    /* The refresh button is render-gated in PHP above; this rule only keeps
+       role preview honest for an admin previewing 'viewer', whose markup is
+       rendered with their real (admin) role. */
     body.role-viewer .db-refresh-btn { display: none !important; }
 
     /* Cells that open an edit modal lose their affordance cues. */
@@ -3485,9 +3520,17 @@ async function dbSaveStats(matched) {
         if (changed) updates.push(stats);
     }
 
-    if (!updates.length) return;
+    // Every matched site is reported as observed, even when nothing changed —
+    // the score-history table needs to record that we looked, not only that a
+    // value moved. Without this, a steady site's history would look identical
+    // to one that stopped being monitored.
+    const observed = matched
+        .map(({ row }) => parseInt(row.dataset.id, 10))
+        .filter(Number.isInteger);
 
-    await api({ action: 'save_dubbot_stats', stats: updates });
+    if (!updates.length && !observed.length) return;
+
+    await api({ action: 'save_dubbot_stats', stats: updates, observed });
 
     // Update data-db-saved attrs so next refresh detects changes correctly
     for (const { row } of matched) {

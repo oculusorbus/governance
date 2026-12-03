@@ -17,6 +17,78 @@ try {
     exit;
 }
 
+/**
+ * Append an accessibility-score observation to dubbot_score_history.
+ *
+ * Run-length encoded: if the site's most recent row already carries this
+ * accessibility value, extend that row's last_seen_at instead of inserting a
+ * duplicate. Comparison is null-safe — SQL Server has no IS NOT DISTINCT
+ * FROM, so the EXISTS/INTERSECT idiom stands in for it, and a site whose
+ * score is NULL both before and after counts as unchanged rather than
+ * inserting a new row on every refresh.
+ */
+function dubbot_history_record(PDO $pdo, int $siteId, $accessibility, $score, $pagesCount): void {
+    $extend = $pdo->prepare("
+        UPDATE h
+           SET last_seen_at = SYSUTCDATETIME()
+          FROM dubbot_score_history h
+         WHERE h.id = (SELECT TOP 1 id FROM dubbot_score_history
+                        WHERE site_id = ? ORDER BY first_seen_at DESC, id DESC)
+           AND EXISTS (SELECT h.accessibility
+                       INTERSECT
+                       SELECT CAST(? AS DECIMAL(6,2)))
+    ");
+    $extend->execute([$siteId, $accessibility]);
+    if ($extend->rowCount() > 0) {
+        return;
+    }
+
+    $pdo->prepare("
+        INSERT INTO dubbot_score_history
+            (site_id, accessibility, score, pages_count, source)
+        VALUES (?, ?, ?, ?, 'refresh')
+    ")->execute([$siteId, $accessibility, $score, $pagesCount]);
+}
+
+/**
+ * Mark the latest history row for each of these sites as still observed.
+ * One set-based statement rather than a query per site — this runs for every
+ * matched site on every refresh, not just the changed ones.
+ */
+function dubbot_history_touch(PDO $pdo, array $siteIds): int {
+    if (!$siteIds) return 0;
+    $in = implode(',', array_fill(0, count($siteIds), '?'));
+    // Seed a baseline row for any observed site that has no history at all.
+    // Without this, a site whose score never moves would never be written:
+    // the per-site append above only fires on a change, so stable sites would
+    // hold an empty history indefinitely. This also means history bootstraps
+    // itself from the current snapshot on the first refresh after deployment,
+    // with no separate migration step.
+    $seed = $pdo->prepare("
+        INSERT INTO dubbot_score_history
+            (site_id, accessibility, score, pages_count, source)
+        SELECT d.site_id, d.accessibility, d.score, d.pages_count, 'refresh'
+          FROM dubbot_stats d
+         WHERE d.site_id IN ($in)
+           AND NOT EXISTS (SELECT 1 FROM dubbot_score_history h
+                            WHERE h.site_id = d.site_id)
+    ");
+    $seed->execute($siteIds);
+
+    $stmt = $pdo->prepare("
+        UPDATE h
+           SET last_seen_at = SYSUTCDATETIME()
+          FROM dubbot_score_history h
+          JOIN (SELECT site_id, MAX(id) AS id
+                  FROM dubbot_score_history
+                 WHERE site_id IN ($in)
+                 GROUP BY site_id) latest
+            ON h.id = latest.id
+    ");
+    $stmt->execute($siteIds);
+    return $stmt->rowCount() + $seed->rowCount();
+}
+
 $input  = json_decode(file_get_contents('php://input'), true) ?? [];
 $action = $input['action'] ?? ($_GET['action'] ?? '');
 
@@ -28,8 +100,9 @@ $action = $input['action'] ?? ($_GET['action'] ?? '');
 //
 // Default-deny by omission: an action not named below requires 'editor', so
 // a new action added later is gated until someone decides otherwise.
-const API_READ_ACTIONS  = ['get_roles', 'search_employees', 'get_vp_leads'];
-const API_ADMIN_ACTIONS = ['delete_site'];
+const API_READ_ACTIONS  = ['get_roles', 'search_employees', 'get_vp_leads',
+                           'get_score_history'];
+const API_ADMIN_ACTIONS = ['delete_site', 'import_dubbot_history'];
 
 if (in_array($action, API_ADMIN_ACTIONS, true)) {
     api_require_role('admin');
@@ -284,7 +357,9 @@ try { switch ($action) {
     // ── Save DubBot stats (upsert, only changed rows sent from JS) ───────
     case 'save_dubbot_stats':
         $rows = $input['stats'] ?? [];
-        if (empty($rows)) { echo json_encode(['success' => true, 'saved' => 0]); break; }
+        // No early return on an empty $rows: the steady-state refresh changes
+        // nothing, and that is precisely the case where the observation bump
+        // below is the only evidence the scan happened.
         $stmt = $pdo->prepare("
             MERGE dubbot_stats AS target
             USING (SELECT ? AS site_id) AS src
@@ -309,21 +384,99 @@ try { switch ($action) {
         foreach ($rows as $r) {
             $siteId = (int)($r['site_id'] ?? 0);
             if (!$siteId) continue;
+            // Named before being flattened — the history call below needs
+            // three of these by meaning, and positional indices into $vals
+            // would silently log the wrong metric if the MERGE's column order
+            // ever changed.
+            $score         = isset($r['score'])          ? (float)$r['score']          : null;
+            $accessibility = isset($r['accessibility'])  ? (float)$r['accessibility']  : null;
+            $pagesCount    = isset($r['pages_count'])    ? (int)$r['pages_count']      : null;
             $vals = [
-                isset($r['score'])          ? (float)$r['score']          : null,
-                isset($r['accessibility'])  ? (float)$r['accessibility']  : null,
+                $score,
+                $accessibility,
                 isset($r['best_practices']) ? (float)$r['best_practices'] : null,
                 isset($r['web_governance']) ? (float)$r['web_governance'] : null,
                 isset($r['seo'])            ? (float)$r['seo']            : null,
                 isset($r['bad_links'])      ? (float)$r['bad_links']      : null,
                 isset($r['spelling'])       ? (float)$r['spelling']       : null,
-                isset($r['pages_count'])    ? (int)$r['pages_count']      : null,
+                $pagesCount,
             ];
             // $vals appears twice: once for the MERGE's UPDATE branch, once for its INSERT branch
             $stmt->execute([$siteId, ...$vals, ...$vals]);
+            dubbot_history_record($pdo, $siteId, $accessibility, $score, $pagesCount);
             $saved++;
         }
-        echo json_encode(['success' => true, 'saved' => $saved]);
+
+        // Sites whose scores did not change still need their observation
+        // recorded, otherwise the history cannot distinguish "score held
+        // steady" from "we stopped looking". The client sends every matched
+        // site here, not just the changed ones.
+        $observed = array_values(array_unique(array_filter(
+            array_map('intval', (array)($input['observed'] ?? []))
+        )));
+        $touched = $observed ? dubbot_history_touch($pdo, $observed) : 0;
+
+        echo json_encode(['success' => true, 'saved' => $saved, 'observed' => $touched]);
+        break;
+
+    // ── Read retained accessibility-score history for one site ───────────
+    // The evidence-retention read for finding #2. Returns oldest-first so the
+    // series can be charted or tabulated directly.
+    case 'get_score_history':
+        $siteId = (int)($input['site_id'] ?? $_GET['site_id'] ?? 0);
+        if (!$siteId) { echo json_encode(['error' => 'site_id required']); break; }
+        $stmt = $pdo->prepare("
+            SELECT accessibility, score, pages_count, source,
+                   CONVERT(VARCHAR(19), first_seen_at, 126) AS first_seen_at,
+                   CONVERT(VARCHAR(19), last_seen_at,  126) AS last_seen_at
+              FROM dubbot_score_history
+             WHERE site_id = ?
+             ORDER BY first_seen_at, id
+        ");
+        $stmt->execute([$siteId]);
+        echo json_encode(['success' => true, 'site_id' => $siteId,
+                          'history' => $stmt->fetchAll()]);
+        break;
+
+    // ── One-time historical backfill from DubBot trend data ──────────────
+    // The action plan commits to seeding history from DubBot's own trend
+    // history so cycle-over-cycle comparisons are usable before the app has
+    // accumulated its own. Rows are inserted with explicit timestamps and
+    // marked source='backfill' so imported values are never mistaken for
+    // observations this app actually made. Idempotent per (site, timestamp).
+    case 'import_dubbot_history':
+        $rows = $input['rows'] ?? [];
+        if (empty($rows)) { echo json_encode(['success' => true, 'imported' => 0]); break; }
+        $stmt = $pdo->prepare("
+            INSERT INTO dubbot_score_history
+                (site_id, accessibility, score, pages_count,
+                 first_seen_at, last_seen_at, source)
+            SELECT ?, ?, ?, ?, ?, ?, 'backfill'
+             WHERE NOT EXISTS (
+                SELECT 1 FROM dubbot_score_history
+                 WHERE site_id = ? AND first_seen_at = ? AND source = 'backfill')
+        ");
+        $imported = 0;
+        $skipped  = 0;
+        foreach ($rows as $r) {
+            $siteId = (int)($r['site_id'] ?? 0);
+            $at     = (string)($r['observed_at'] ?? '');
+            // Expect ISO-8601 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS'.
+            if (!$siteId || !preg_match('/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?)?$/', $at)) {
+                $skipped++;
+                continue;
+            }
+            $stmt->execute([
+                $siteId,
+                isset($r['accessibility']) ? (float)$r['accessibility'] : null,
+                isset($r['score'])         ? (float)$r['score']         : null,
+                isset($r['pages_count'])   ? (int)$r['pages_count']     : null,
+                $at, $at,
+                $siteId, $at,
+            ]);
+            $imported += $stmt->rowCount();
+        }
+        echo json_encode(['success' => true, 'imported' => $imported, 'skipped' => $skipped]);
         break;
 
     // ── Save DubBot enrollment status for Content/Tech Lead employees ─────
